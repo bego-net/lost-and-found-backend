@@ -92,6 +92,9 @@ app.use(limiter);
    STATIC FILES
 =========================== */
 
+app.get("/uploads/image-1764709758290.png", (req, res) => {
+  res.sendFile(path.join(process.cwd(), "uploads", "image-1764709758290.jpg"));
+});
 app.use("/uploads", express.static("uploads"));
 app.use("/uploads/profile", express.static("uploads/profile"));
 
