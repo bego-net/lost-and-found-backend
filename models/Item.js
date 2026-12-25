@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { resolveNormalizedCategory } from "../utils/categoryCompatibility.js";
 
 const ItemSchema = new mongoose.Schema({
   title: {
@@ -19,9 +20,17 @@ const ItemSchema = new mongoose.Schema({
     required: true,
   },
 
+  // Original category value is preserved untouched for legacy compatibility
   category: {
     type: String,
     required: true,
+  },
+
+  // Derived canonical category used for strict matching & indexed pre-filtering
+  normalizedCategory: {
+    type: String,
+    index: true,
+    default: null,
   },
 
   images: {
@@ -29,15 +38,20 @@ const ItemSchema = new mongoose.Schema({
     default: [],
   },
 
-  imageEmbeddings: [
-    {
-      imageUrl: { type: String, required: true },
-      embedding: { type: [Number], default: [] },
-      modelName: { type: String, default: "openai/clip-vit-base-patch32" },
-      modelVersion: { type: String, default: "v1" },
-      createdAt: { type: Date, default: Date.now },
-    },
-  ],
+  // Excluded from public queries by default; use .select("+imageEmbeddings") internally
+  imageEmbeddings: {
+    type: [
+      {
+        imageUrl: { type: String, required: true },
+        embedding: { type: [Number], default: [] },
+        modelName: { type: String, default: "openai/clip-vit-base-patch32" },
+        modelVersion: { type: String, default: "v1" },
+        createdAt: { type: Date, default: Date.now },
+      },
+    ],
+    default: [],
+    select: false,
+  },
 
 
   location: {
@@ -79,7 +93,37 @@ const ItemSchema = new mongoose.Schema({
   }
 });
 
+// Always strip imageEmbeddings when serializing documents to JSON/objects
+function stripEmbeddingsTransform(_doc, ret) {
+  delete ret.imageEmbeddings;
+  return ret;
+}
+
+ItemSchema.set("toJSON", { transform: stripEmbeddingsTransform });
+ItemSchema.set("toObject", { transform: stripEmbeddingsTransform });
+
+// Keep normalizedCategory synced without modifying the original category field
+ItemSchema.pre("save", function (next) {
+  if (
+    this.isNew ||
+    this.isModified("category") ||
+    this.isModified("title") ||
+    this.isModified("description") ||
+    !this.normalizedCategory
+  ) {
+    this.normalizedCategory = resolveNormalizedCategory({
+      category: this.category,
+      title: this.title,
+      description: this.description,
+    });
+  }
+  next();
+});
+
 // Enable text search on title + description
 ItemSchema.index({ title: "text", description: "text" });
+// Compound indexes for fast matching pre-filtering
+ItemSchema.index({ type: 1, status: 1, normalizedCategory: 1 });
+ItemSchema.index({ type: 1, status: 1, category: 1 });
 
 export default mongoose.model("Item", ItemSchema);

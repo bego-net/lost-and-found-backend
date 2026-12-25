@@ -3,6 +3,8 @@ import Item from "../models/Item.js";
 import Notification from "../models/Notification.js";
 import { findMatches } from "./aiController.js";
 import { processItemImages } from "../services/visionService.js";
+import { sanitizeItemForResponse } from "../services/hybridMatcher.js";
+import { resolveNormalizedCategory } from "../utils/categoryCompatibility.js";
 
 function toPublicPath(filePath) {
   if (!filePath) return null;
@@ -74,11 +76,18 @@ export const createItem = async (req, res) => {
       : [];
 
     // 1. Create Item in DB immediately for fast API response
+    const normalizedCategory = resolveNormalizedCategory({
+      category,
+      title,
+      description,
+    });
+
     const newItem = await Item.create({
       title,
       description,
       type,
       category,
+      normalizedCategory,
       location,
       latitude: parseNumber(latitude),
       longitude: parseNumber(longitude),
@@ -88,10 +97,10 @@ export const createItem = async (req, res) => {
       user: req.user._id,
     });
 
-    // 2. Return HTTP 201 Created immediately to the user
+    // 2. Return HTTP 201 Created immediately to the user (never expose imageEmbeddings)
     res.status(201).json({
       message: "Item posted successfully",
-      item: newItem,
+      item: sanitizeItemForResponse(newItem),
     });
 
     // 3. Asynchronously generate embeddings, run hybrid matching, & send socket notifications in background
@@ -111,7 +120,7 @@ export const createItem = async (req, res) => {
         }
 
         // Step B: Reload item from DB to ensure fresh state with embeddings
-        const freshItem = await Item.findById(newItem._id).lean();
+        const freshItem = await Item.findById(newItem._id).select("+imageEmbeddings").lean();
         if (!freshItem) {
           console.error(`[ItemController] Item ${newItem._id} not found after save`);
           return;

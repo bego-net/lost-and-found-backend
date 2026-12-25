@@ -1,6 +1,6 @@
 import Item from "../models/Item.js";
 import Match from "../models/Match.js";
-import { computeAndStoreMatches } from "../services/hybridMatcher.js";
+import { computeAndStoreMatches, sanitizeItemForResponse } from "../services/hybridMatcher.js";
 import { matchCache } from "../services/cacheService.js";
 
 /**
@@ -13,7 +13,7 @@ export const findMatches = async (newItem) => {
     return result;
   } catch (error) {
     console.error("[AiController] findMatches Error:", error);
-    return { matches: [], notifications: [] };
+    return { matches: [], notifications: [], metrics: null };
   }
 };
 
@@ -32,15 +32,16 @@ export const getItemMatches = async (req, res) => {
       return res.json(cachedResponse);
     }
 
-    const item = await Item.findById(id).lean();
+    const item = await Item.findById(id).select("+imageEmbeddings").lean();
     if (!item) {
       return res.status(404).json({ message: "Item not found" });
     }
 
-    // Fetch stored matches from Match collection
+    // Fetch stored matches from Match collection (imageEmbeddings excluded by schema select: false)
     let matches = await Match.find({ sourceItem: id })
       .populate({
         path: "targetItem",
+        select: "-imageEmbeddings",
         populate: { path: "user", select: "name profileImage email" },
       })
       .sort({ overallScore: -1 })
@@ -53,6 +54,7 @@ export const getItemMatches = async (req, res) => {
       matches = await Match.find({ sourceItem: id })
         .populate({
           path: "targetItem",
+          select: "-imageEmbeddings",
           populate: { path: "user", select: "name profileImage email" },
         })
         .sort({ overallScore: -1 })
@@ -60,12 +62,25 @@ export const getItemMatches = async (req, res) => {
         .lean();
     }
 
-    // Format response
+    const sourceIdStr = item._id.toString();
+    const sourceUserStr = item.user ? item.user.toString() : null;
+
+    // Defense-in-depth: exclude null, returned, self, or same-user target items
     const formattedMatches = matches
-      .filter((m) => m.targetItem != null)
+      .filter((m) => {
+        const target = m.targetItem;
+        if (!target) return false;
+        if (target.status === "returned") return false;
+        if (target._id && target._id.toString() === sourceIdStr) return false;
+        const targetUserId = target.user?._id || target.user;
+        if (sourceUserStr && targetUserId && targetUserId.toString() === sourceUserStr) {
+          return false;
+        }
+        return true;
+      })
       .map((m) => ({
         _id: m._id,
-        item: m.targetItem,
+        item: sanitizeItemForResponse(m.targetItem),
         similarity: m.overallScore,
         scores: {
           overallScore: m.overallScore,
@@ -102,12 +117,12 @@ export const refreshItemMatches = async (req, res) => {
   try {
     const { id } = req.params;
 
-    const item = await Item.findById(id);
+    const item = await Item.findById(id).select("+imageEmbeddings").lean();
     if (!item) {
       return res.status(404).json({ message: "Item not found" });
     }
 
-    const { matches } = await computeAndStoreMatches(item);
+    const { matches, metrics } = await computeAndStoreMatches(item);
 
     // Invalidate cache
     matchCache.delete(`matches_${id}`);
@@ -117,6 +132,7 @@ export const refreshItemMatches = async (req, res) => {
       itemId: id,
       totalMatches: matches.length,
       matches,
+      metrics,
     });
   } catch (error) {
     console.error("[AiController] refreshItemMatches Error:", error);

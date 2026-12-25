@@ -1,5 +1,6 @@
 import User from "../models/User.js";
 import Item from "../models/Item.js";
+import { invalidateMatchesForItem } from "../services/hybridMatcher.js";
 
 /* ==============================
    USERS MANAGEMENT
@@ -55,6 +56,7 @@ export const getAllItems = async (req, res) => {
 
 // DELETE item
 export const deleteItem = async (req, res) => {
+  await invalidateMatchesForItem(req.params.id);
   await Item.findByIdAndDelete(req.params.id);
   res.json({ message: "Item deleted successfully" });
 };

@@ -7,6 +7,12 @@ import cloudUpload from "../middleware/cloudUpload.js";
 import { createItem, normalizeImagePath } from "../controllers/itemController.js";
 import { processItemImages } from "../services/visionService.js";
 import { getItemMatches, refreshItemMatches } from "../controllers/aiController.js";
+import {
+  computeAndStoreMatches,
+  invalidateMatchesForItem,
+  sanitizeItemForResponse,
+} from "../services/hybridMatcher.js";
+import { resolveNormalizedCategory } from "../utils/categoryCompatibility.js";
 
 const router = express.Router();
 
@@ -74,23 +80,37 @@ router.get("/", async (req, res) => {
     const { search, type, category, status, page = 1, limit = 50 } = req.query;
 
     const queryObj = {};
+    const andConditions = [];
 
     if (search) {
       const regex = new RegExp(search, "i");
-      queryObj.$or = [
-        { title: regex },
-        { description: regex },
-        { location: regex },
-        { category: regex },
-      ];
+      andConditions.push({
+        $or: [
+          { title: regex },
+          { description: regex },
+          { location: regex },
+          { category: regex },
+          { normalizedCategory: regex },
+        ],
+      });
     }
 
     if (type === "lost" || type === "found") {
       queryObj.type = type;
     }
 
-    if (category) {
-      queryObj.category = category;
+    if (category && category !== "all") {
+      const catLower = category.trim().toLowerCase();
+      andConditions.push({
+        $or: [
+          { category: new RegExp(`^${catLower.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i") },
+          { normalizedCategory: catLower },
+        ],
+      });
+    }
+
+    if (andConditions.length > 0) {
+      queryObj.$and = andConditions;
     }
 
     if (status) {
@@ -157,7 +177,7 @@ router.post("/:id/refresh-matches", protect, refreshItemMatches);
 ===================================================== */
 router.put("/:id", protect, itemUpload.array("images", 5), async (req, res) => {
   try {
-    const item = await Item.findById(req.params.id);
+    const item = await Item.findById(req.params.id).select("+imageEmbeddings");
 
     if (!item) {
       return res.status(404).json({ message: "Item not found" });
@@ -167,27 +187,111 @@ router.put("/:id", protect, itemUpload.array("images", 5), async (req, res) => {
       return res.status(403).json({ message: "Unauthorized" });
     }
 
-    const updateData = {
-      ...req.body,
-      latitude: req.body.latitude ? Number(req.body.latitude) : item.latitude,
-      longitude: req.body.longitude ? Number(req.body.longitude) : item.longitude,
-    };
+    const updateData = { ...req.body };
 
+    // Prevent clients from directly overwriting derived or internal fields
     delete updateData.images;
+    delete updateData.imageEmbeddings;
+    delete updateData.normalizedCategory;
+    delete updateData.existingImages;
+    delete updateData.replaceImages;
+    delete updateData.user;
 
-    if (req.files && req.files.length > 0) {
-      const newImages = req.files
-        .map((file) => toPublicImagePath(file?.path))
-        .filter((url) => typeof url === "string" && url.length > 0);
+    if (req.body.latitude !== undefined && req.body.latitude !== "") {
+      const parsedLat = Number(req.body.latitude);
+      updateData.latitude = Number.isFinite(parsedLat) ? parsedLat : item.latitude;
+    } else {
+      updateData.latitude = item.latitude;
+    }
 
-      updateData.images = newImages;
+    if (req.body.longitude !== undefined && req.body.longitude !== "") {
+      const parsedLng = Number(req.body.longitude);
+      updateData.longitude = Number.isFinite(parsedLng) ? parsedLng : item.longitude;
+    } else {
+      updateData.longitude = item.longitude;
+    }
 
+    // Recompute normalizedCategory while preserving original category value
+    const nextCategory = updateData.category ?? item.category;
+    const nextTitle = updateData.title ?? item.title;
+    const nextDescription = updateData.description ?? item.description;
+    updateData.normalizedCategory = resolveNormalizedCategory({
+      category: nextCategory,
+      title: nextTitle,
+      description: nextDescription,
+    });
+
+    // Synchronize images and embeddings when images are added, removed, or replaced
+    const hasNewFiles = Array.isArray(req.files) && req.files.length > 0;
+    const hasExistingImagesParam = req.body.existingImages !== undefined;
+    const shouldReplace = req.body.replaceImages === "true" || req.body.replaceImages === true;
+
+    let imagesChanged = false;
+    let retainedImages = Array.isArray(item.images) ? [...item.images] : [];
+
+    if (hasExistingImagesParam) {
+      let requestedExisting = [];
       try {
-        const newEmbeddings = await processItemImages(newImages);
-        updateData.imageEmbeddings = newEmbeddings;
-      } catch (visionErr) {
-        console.error("Vision Service Error during item update:", visionErr);
+        requestedExisting = Array.isArray(req.body.existingImages)
+          ? req.body.existingImages
+          : JSON.parse(req.body.existingImages);
+      } catch {
+        requestedExisting = [];
       }
+      const allowedSet = new Set(item.images || []);
+      const uniqueRequested = Array.isArray(requestedExisting)
+        ? Array.from(
+            new Set(
+              requestedExisting.filter(
+                (url) => typeof url === "string" && allowedSet.has(url)
+              )
+            )
+          )
+        : [];
+      retainedImages = uniqueRequested;
+      const prevSet = new Set(item.images || []);
+      imagesChanged =
+        retainedImages.length !== prevSet.size ||
+        retainedImages.some((url) => !prevSet.has(url));
+    } else if (shouldReplace && hasNewFiles) {
+      retainedImages = [];
+      imagesChanged = true;
+    }
+
+    const newImages = hasNewFiles
+      ? req.files
+          .map((file) => toPublicImagePath(file?.path))
+          .filter((url) => typeof url === "string" && url.length > 0)
+      : [];
+
+    if (newImages.length > 0 || imagesChanged) {
+      const finalImages = shouldReplace
+        ? newImages
+        : [...retainedImages, ...newImages];
+
+      updateData.images = finalImages;
+
+      // Keep embeddings ONLY for images that remain in finalImages
+      const finalSet = new Set(finalImages);
+      const retainedEmbeddings = (item.imageEmbeddings || []).filter(
+        (emb) =>
+          emb &&
+          finalSet.has(emb.imageUrl) &&
+          Array.isArray(emb.embedding) &&
+          emb.embedding.length > 0
+      );
+
+      // Generate embeddings ONLY for newly uploaded images
+      let addedEmbeddings = [];
+      if (newImages.length > 0) {
+        try {
+          addedEmbeddings = await processItemImages(newImages);
+        } catch (visionErr) {
+          console.error("Vision Service Error during item update:", visionErr);
+        }
+      }
+
+      updateData.imageEmbeddings = [...retainedEmbeddings, ...addedEmbeddings];
     }
 
     const updatedItem = await Item.findByIdAndUpdate(req.params.id, updateData, {
@@ -195,9 +299,25 @@ router.put("/:id", protect, itemUpload.array("images", 5), async (req, res) => {
       runValidators: true,
     });
 
+    // Clear stale matches & cache immediately (and for affected counterparts)
+    await invalidateMatchesForItem(req.params.id);
+
+    // Recompute matches asynchronously so response stays fast
+    const itemId = req.params.id;
+    setImmediate(async () => {
+      try {
+        const freshItem = await Item.findById(itemId).select("+imageEmbeddings").lean();
+        if (freshItem && freshItem.status !== "returned") {
+          await computeAndStoreMatches(freshItem);
+        }
+      } catch (bgErr) {
+        console.error("[ItemRoutes] Background rematch after update failed:", bgErr);
+      }
+    });
+
     res.json({
       message: "Item updated successfully",
-      item: updatedItem,
+      item: sanitizeItemForResponse(updatedItem),
     });
 
   } catch (error) {
@@ -216,13 +336,17 @@ router.delete("/:id/image", protect, async (req, res) => {
   try {
     const { image } = req.body;
 
-    const item = await Item.findById(req.params.id);
+    if (!image || typeof image !== "string") {
+      return res.status(400).json({ message: "Image URL or path is required" });
+    }
+
+    const item = await Item.findById(req.params.id).select("+imageEmbeddings");
 
     if (!item) {
       return res.status(404).json({ message: "Item not found" });
     }
 
-    if (item.user.toString() !== req.user._id.toString()) {
+    if (item.user.toString() !== req.user._id.toString() && req.user.role !== "admin") {
       return res.status(403).json({ message: "Unauthorized" });
     }
 
@@ -231,9 +355,26 @@ router.delete("/:id/image", protect, async (req, res) => {
       fs.unlinkSync(filePath);
     }
 
-    item.images = item.images.filter((img) => img !== image);
+    item.images = (item.images || []).filter((img) => img !== image);
+    item.imageEmbeddings = (item.imageEmbeddings || []).filter(
+      (emb) => emb?.imageUrl !== image && item.images.includes(emb?.imageUrl)
+    );
 
     await item.save();
+
+    // Clear stale matches & cache, then recompute asynchronously
+    await invalidateMatchesForItem(item._id);
+    const itemId = item._id;
+    setImmediate(async () => {
+      try {
+        const freshItem = await Item.findById(itemId).select("+imageEmbeddings").lean();
+        if (freshItem && freshItem.status !== "returned") {
+          await computeAndStoreMatches(freshItem);
+        }
+      } catch (bgErr) {
+        console.error("[ItemRoutes] Background rematch after image delete failed:", bgErr);
+      }
+    });
 
     res.json({
       message: "Image deleted successfully",
@@ -256,7 +397,7 @@ router.delete("/:id", protect, async (req, res) => {
       return res.status(404).json({ message: "Item not found" });
     }
 
-    if (item.user.toString() !== req.user._id.toString()) {
+    if (item.user.toString() !== req.user._id.toString() && req.user.role !== "admin") {
       return res.status(403).json({ message: "Unauthorized" });
     }
 
@@ -269,6 +410,7 @@ router.delete("/:id", protect, async (req, res) => {
       })
     );
 
+    await invalidateMatchesForItem(item._id);
     await item.deleteOne();
 
     res.json({ message: "Item and images deleted successfully" });
@@ -290,7 +432,7 @@ router.post("/:id/claim", protect, async (req, res) => {
     item.status = "claimed";
     await item.save();
 
-    res.json({ message: "Item claimed successfully", item });
+    res.json({ message: "Item claimed successfully", item: sanitizeItemForResponse(item) });
   } catch (error) {
     console.error("Claim Error:", error);
     res.status(500).json({ message: "Server error" });
@@ -312,8 +454,9 @@ router.post("/:id/return", protect, async (req, res) => {
 
     item.status = "returned";
     await item.save();
+    await invalidateMatchesForItem(item._id);
 
-    res.json({ message: "Item marked as returned", item });
+    res.json({ message: "Item marked as returned", item: sanitizeItemForResponse(item) });
   } catch (error) {
     console.error("Return Error:", error);
     res.status(500).json({ message: "Server error" });
@@ -335,8 +478,9 @@ router.post("/:id/received", protect, async (req, res) => {
 
     item.status = "returned";
     await item.save();
+    await invalidateMatchesForItem(item._id);
 
-    res.json({ message: "Item confirmed received", item });
+    res.json({ message: "Item confirmed received", item: sanitizeItemForResponse(item) });
   } catch (error) {
     console.error("Received Error:", error);
     res.status(500).json({ message: "Server error" });

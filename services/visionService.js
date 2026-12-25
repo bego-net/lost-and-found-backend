@@ -120,7 +120,9 @@ export async function processItemImages(imageUrls = []) {
 }
 
 /**
- * Send candidate embeddings and target embeddings to FastAPI Vision Service for matrix cosine ranking.
+ * @deprecated Option B uses Node.js cosine similarity inside hybridMatcher.js
+ * using stored, normalized CLIP embeddings so candidate embeddings are never sent
+ * to the Python vision service during normal searches. Kept only for legacy compatibility.
  *
  * @param {Array<number[]>} targetEmbeddings
  * @param {Array<{ id: string, embeddings: Array<number[]> }>} candidates
