@@ -1,7 +1,6 @@
-import dotenv from "dotenv";
+import "dotenv/config";
 import mongoose from "mongoose";
-
-dotenv.config();
+import { getMongoDbName, getMongoConnectOptions } from "../config/db.js";
 
 async function runReadOnlyAudit() {
   const uri = process.env.MONGO_URI;
@@ -10,14 +9,18 @@ async function runReadOnlyAudit() {
     process.exit(1);
   }
 
+  const dbName = getMongoDbName();
   const isAtlas = uri.includes("mongodb+srv://");
-  console.log(`Connecting in read-only mode (Atlas SRV: ${isAtlas})...`);
+  console.log(`Connecting in read-only mode (Atlas SRV: ${isAtlas}, dbName: ${dbName})...`);
 
   try {
-    await mongoose.connect(uri, {
-      serverSelectionTimeoutMS: 8000,
-      readPreference: "secondaryPreferred",
-    });
+    await mongoose.connect(
+      uri,
+      getMongoConnectOptions({
+        serverSelectionTimeoutMS: 8000,
+        readPreference: "secondaryPreferred",
+      })
+    );
 
     const db = mongoose.connection.db;
     const items = db.collection("items");

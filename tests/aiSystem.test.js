@@ -1,3 +1,6 @@
+import fs from "fs";
+import path from "path";
+import { fileURLToPath } from "url";
 import { matchCache } from "../services/cacheService.js";
 import {
   computeHybridMatches,
@@ -12,8 +15,22 @@ import {
   buildCategoryPreFilter,
   CATEGORY_COMPATIBILITY,
 } from "../utils/categoryCompatibility.js";
-import { processItemImages } from "../services/visionService.js";
+import { processItemImages, getVisionConfig } from "../services/visionService.js";
+import {
+  RETRY_BACKOFF_MS,
+  computeBackoffDelayMs,
+  sanitizeLogMessage,
+  enqueueFailedEmbeddings,
+  cancelRetryJobsForItem,
+  processRetryJob,
+  recoverPendingEmbeddingJobs,
+} from "../services/embeddingRetryService.js";
+import EmbeddingRetryJob from "../models/EmbeddingRetryJob.js";
+import { getMongoDbName, getMongoConnectOptions, DEFAULT_MONGO_DB_NAME } from "../config/db.js";
+import { isCloudinaryConfigured } from "../routes/itemRoutes.js";
 import Item from "../models/Item.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 /**
  * Deterministic helper to create a unit-normalized synthetic CLIP-like vector.
@@ -63,6 +80,62 @@ async function runTests() {
 
   matchCache.delete("test_key");
   assert(matchCache.get("test_key") === null, "Memory cache deletion operates correctly");
+
+  // ------------------------------------------------------------------
+  // 1b. Database Name & Lazy Env Loading Tests
+  // ------------------------------------------------------------------
+  assert(DEFAULT_MONGO_DB_NAME === "lostfoundDB", "Default database name is lostfoundDB (never test)");
+  assert(getMongoDbName({ MONGO_DB_NAME: "lostfoundDB" }) === "lostfoundDB", "getMongoDbName respects MONGO_DB_NAME");
+  assert(getMongoDbName({ MONGO_DB_NAME: "  customDB  " }) === "customDB", "getMongoDbName trims whitespace");
+  assert(getMongoDbName({ MONGO_DB_NAME: "" }) === "lostfoundDB", "getMongoDbName falls back to lostfoundDB when empty");
+  assert(getMongoDbName({}) === "lostfoundDB", "getMongoDbName falls back to lostfoundDB when unset");
+
+  const connectOpts = getMongoConnectOptions({ serverSelectionTimeoutMS: 5000 }, { MONGO_DB_NAME: "lostfoundDB" });
+  assert(connectOpts.dbName === "lostfoundDB" && connectOpts.serverSelectionTimeoutMS === 5000, "getMongoConnectOptions sets explicit dbName while preserving options");
+
+  // Lazy vision env reading (immune to ESM import hoisting)
+  const vCfg = getVisionConfig({
+    VISION_SERVICE_URL: "https://vision.example.com",
+    VISION_SERVICE_TIMEOUT: "15000",
+    VISION_API_SECRET: "secret-token",
+    CLIP_MODEL_NAME: "openai/clip-vit-base-patch32",
+    CLIP_MODEL_VERSION: "v2",
+  });
+  assert(
+    vCfg.url === "https://vision.example.com" &&
+      vCfg.timeout === 15000 &&
+      vCfg.apiSecret === "secret-token" &&
+      vCfg.modelVersion === "v2",
+    "getVisionConfig reads env vars and VISION_API_SECRET lazily after module load"
+  );
+  assert(
+    getVisionConfig({}).timeout === 25000,
+    "getVisionConfig defaults timeout to 25000ms for Cloud Run cold starts"
+  );
+
+  // Lazy Cloudinary env check (immune to ESM import hoisting)
+  assert(!isCloudinaryConfigured({}), "isCloudinaryConfigured returns false when vars missing");
+  assert(
+    isCloudinaryConfigured({
+      CLOUDINARY_CLOUD_NAME: "demo",
+      CLOUDINARY_API_KEY: "key",
+      CLOUDINARY_API_SECRET: "secret",
+    }),
+    "isCloudinaryConfigured returns true lazily when all vars present"
+  );
+
+  // Verify entrypoints and scripts load dotenv/config as first import
+  const backendRoot = path.resolve(__dirname, "..");
+  for (const relPath of [
+    "server.js",
+    "scripts/auditCategories.js",
+    "scripts/backfillNormalizedCategories.js",
+    "scripts/backfillEmbeddings.js",
+  ]) {
+    const src = fs.readFileSync(path.join(backendRoot, relPath), "utf8");
+    const firstImportMatch = src.match(/^\s*(?:\/\*[\s\S]*?\*\/\s*)*import\s+["']dotenv\/config["'];/);
+    assert(Boolean(firstImportMatch), `${relPath} imports dotenv/config before all other modules`);
+  }
 
   // ------------------------------------------------------------------
   // 2. Category Compatibility & Legacy Keyword Classification Tests
@@ -141,6 +214,98 @@ async function runTests() {
       resolveNormalizedCategory({ category: "electronics", title: "Sony Headset" })
     ),
     "Legacy electronics charger & headset do NOT match each other"
+  );
+
+  // Explicit canonical categories are authoritative (never overridden by title keywords)
+  assert(
+    resolveNormalizedCategory({ category: "headset", title: "i phone earpad" }) === "headset",
+    "Explicit headset + 'i phone earpad' stays headset"
+  );
+  assert(
+    resolveNormalizedCategory({ category: "headset", title: "samsung earpod" }) === "headset",
+    "Explicit headset + 'samsung earpod' stays headset"
+  );
+  assert(
+    resolveNormalizedCategory({ category: "phone", title: "iphone with airpods" }) === "phone",
+    "Explicit phone + title mentioning headset stays phone"
+  );
+  assert(
+    resolveNormalizedCategory({ category: "charger", title: "iphone charger" }) === "charger",
+    "Explicit charger + 'iphone charger' stays charger"
+  );
+  assert(
+    resolveNormalizedCategory({ category: "jewelry", title: "Wallet" }) === "jewelry",
+    "Explicit canonical jewelry is authoritative over title keywords"
+  );
+  assert(
+    resolveNormalizedCategory({ category: "bags", title: "laptop bag with key" }) === "bags",
+    "Explicit canonical bags is authoritative over title keywords"
+  );
+
+  // Broad/legacy category keyword classification tests (including earbud synonyms & other materials)
+  assert(
+    resolveNormalizedCategory({ category: "electronics", title: "black earpode" }) === "headset",
+    "Broad electronics + 'black earpode' classifies as headset"
+  );
+  assert(
+    resolveNormalizedCategory({ category: "other", title: "earpods" }) === "headset",
+    "Broad other + 'earpods' classifies as headset"
+  );
+  assert(
+    resolveNormalizedCategory({ category: "other", title: "i phone earpad" }) === "headset",
+    "Broad other + 'i phone earpad' classifies as headset before phone"
+  );
+  assert(
+    resolveNormalizedCategory({ category: "other", title: "earpads" }) === "headset",
+    "Broad other + 'earpads' classifies as headset"
+  );
+  assert(
+    resolveNormalizedCategory({ category: "accessories", title: "Wallet" }) === "wallet",
+    "Broad accessories + 'Wallet' classifies as wallet"
+  );
+  assert(
+    resolveNormalizedCategory({ category: "accessories", title: "Glass" }) === "glasses",
+    "Broad accessories + 'Glass' classifies as glasses"
+  );
+  assert(
+    resolveNormalizedCategory({ category: "other", title: "ring" }) === "jewelry",
+    "Broad other + 'ring' classifies as jewelry"
+  );
+  assert(
+    resolveNormalizedCategory({ category: "other", title: "key" }) === "keys",
+    "Broad other + 'key' classifies as keys"
+  );
+  assert(
+    resolveNormalizedCategory({ category: "other", title: "eye glass" }) === "glasses",
+    "Broad other + 'eye glass' classifies as glasses"
+  );
+  assert(
+    resolveNormalizedCategory({ category: "other", title: "eye glasses" }) === "glasses",
+    "Broad other + 'eye glasses' classifies as glasses"
+  );
+  assert(
+    resolveNormalizedCategory({ category: "electronics", title: "wire" }) === "charger",
+    "Broad electronics + 'wire' classifies as charger"
+  );
+  assert(
+    resolveNormalizedCategory({ category: "accessories", title: "bracelets" }) === "jewelry",
+    "Broad accessories + 'bracelets' classifies as jewelry"
+  );
+  assert(
+    resolveNormalizedCategory({ category: "other", title: "drinking glass" }) === "other",
+    "Ambiguous 'drinking glass' is NOT misclassified as eyeglasses"
+  );
+  assert(
+    areCategoriesCompatible("keys", "keys") && !areCategoriesCompatible("keys", "bags"),
+    "Canonical category 'keys' is supported and matches only keys"
+  );
+  assert(
+    resolveNormalizedCategory({
+      category: "wallet",
+      title: "Black leather item",
+      description: "Found near my phone and bag",
+    }) === "wallet",
+    "Weak description keywords do NOT override a reliable granular category"
   );
 
   // Verify MongoDB pre-filter builder structure
@@ -428,6 +593,379 @@ async function runTests() {
   assert(precisionAt3 === 100, `Precision@3 is 100% (got ${precisionAt3}%)`);
   assert(falseMatchRate === 0, `False-match rate is 0% (got ${falseMatchRate}%)`);
   assert(avgReduction >= 80, `Average candidate reduction >= 80% (got ${avgReduction}%)`);
+
+  // ------------------------------------------------------------------
+  // 7. Persistent Embedding Retry & Recovery Tests (in-memory stores)
+  // ------------------------------------------------------------------
+  assert(
+    JSON.stringify(RETRY_BACKOFF_MS) === JSON.stringify([5000, 15000, 30000, 60000]),
+    "Bounded exponential backoff schedule is [5s, 15s, 30s, 60s]"
+  );
+  assert(
+    computeBackoffDelayMs(1) === 5000 &&
+      computeBackoffDelayMs(2) === 15000 &&
+      computeBackoffDelayMs(3) === 30000 &&
+      computeBackoffDelayMs(4) === 60000 &&
+      computeBackoffDelayMs(10) === 60000,
+    "computeBackoffDelayMs clamps to bounded schedule"
+  );
+  assert(
+    sanitizeLogMessage("https://user:secretpass@api.example.com/embed") ===
+      "https://***@api.example.com/embed",
+    "sanitizeLogMessage strips embedded URL credentials"
+  );
+
+  // Verify unique compound index { item: 1, imageUrl: 1 } on EmbeddingRetryJob schema
+  const retryIndexes = EmbeddingRetryJob.schema.indexes();
+  const hasUniqueItemUrlIndex = retryIndexes.some(
+    ([fields, opts]) => fields.item === 1 && fields.imageUrl === 1 && opts?.unique === true
+  );
+  assert(hasUniqueItemUrlIndex, "EmbeddingRetryJob schema enforces unique { item, imageUrl } index");
+
+  // Helper: minimal in-memory mock for ItemModel & JobModel
+  function createMockStores(initialItems = [], initialJobs = []) {
+    const itemsMap = new Map(initialItems.map((it) => [it._id.toString(), structuredClone(it)]));
+    const jobsList = initialJobs.map((j) => structuredClone(j));
+    let jobSeq = 1;
+
+    const ItemModel = {
+      findById(id) {
+        const key = id.toString();
+        const doc = itemsMap.get(key) || null;
+        return {
+          select() {
+            return {
+              lean: async () => (doc ? structuredClone(doc) : null),
+            };
+          },
+        };
+      },
+      async updateOne(filter, update) {
+        const key = filter._id.toString();
+        const doc = itemsMap.get(key);
+        if (!doc) return { modifiedCount: 0 };
+        if (update.$set) Object.assign(doc, structuredClone(update.$set));
+        return { modifiedCount: 1 };
+      },
+    };
+
+    const matchesFilter = (job, filter = {}) => {
+      for (const [k, v] of Object.entries(filter)) {
+        if (k === "imageUrl" && v && typeof v === "object" && Array.isArray(v.$in)) {
+          if (!v.$in.includes(job.imageUrl)) return false;
+        } else if (k === "status" && v && typeof v === "object" && Array.isArray(v.$in)) {
+          if (!v.$in.includes(job.status)) return false;
+        } else if (k === "nextRetryAt" && v && typeof v === "object" && v.$lte) {
+          if (new Date(job.nextRetryAt).getTime() > new Date(v.$lte).getTime()) return false;
+        } else if (job[k]?.toString() !== v?.toString()) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    const JobModel = {
+      _jobs: jobsList,
+      async findOneAndUpdate(filter, update, opts = {}) {
+        let existing = jobsList.find((j) => matchesFilter(j, filter));
+        if (!existing && opts.upsert) {
+          existing = {
+            _id: `job_${jobSeq++}`,
+            item: filter.item,
+            imageUrl: filter.imageUrl,
+            ...(update.$set || {}),
+          };
+          jobsList.push(existing);
+        } else if (existing && update.$set) {
+          Object.assign(existing, structuredClone(update.$set));
+        }
+        return existing ? structuredClone(existing) : null;
+      },
+      async updateOne(filter, update) {
+        const existing = jobsList.find((j) => matchesFilter(j, filter));
+        if (!existing) return { modifiedCount: 0 };
+        if (update.$set) Object.assign(existing, structuredClone(update.$set));
+        return { modifiedCount: 1 };
+      },
+      async updateMany(filter, update) {
+        let count = 0;
+        for (const j of jobsList) {
+          if (matchesFilter(j, filter)) {
+            if (update.$set) Object.assign(j, structuredClone(update.$set));
+            count++;
+          }
+        }
+        return { modifiedCount: count };
+      },
+      find(filter) {
+        const matched = jobsList.filter((j) => matchesFilter(j, filter));
+        return {
+          sort() {
+            return {
+              limit() {
+                return { lean: async () => matched.map((j) => structuredClone(j)) };
+              },
+            };
+          },
+        };
+      },
+      findOne(filter) {
+        const matched = jobsList
+          .filter((j) => matchesFilter(j, filter))
+          .sort((a, b) => new Date(a.nextRetryAt) - new Date(b.nextRetryAt));
+        return {
+          sort() {
+            return {
+              select() {
+                return { lean: async () => (matched[0] ? structuredClone(matched[0]) : null) };
+              },
+            };
+          },
+        };
+      },
+    };
+
+    return { itemsMap, jobsList, ItemModel, JobModel };
+  }
+
+  // 7a. Duplicate job prevention
+  {
+    const { JobModel, jobsList } = createMockStores();
+    await enqueueFailedEmbeddings("item_dup", ["https://img/a.jpg", "https://img/a.jpg"], {
+      JobModel,
+      scheduleTimer: false,
+    });
+    await enqueueFailedEmbeddings("item_dup", ["https://img/a.jpg"], {
+      JobModel,
+      scheduleTimer: false,
+    });
+    assert(jobsList.length === 1, "Duplicate retry jobs for the same item/image are prevented");
+  }
+
+  // 7b. Retry success + preserving existing valid embeddings (multi-image)
+  {
+    const existingEmb = { imageUrl: "https://img/1.jpg", embedding: VEC_WALLET_A };
+    const { itemsMap, jobsList, ItemModel, JobModel } = createMockStores([
+      {
+        _id: "item_multi",
+        status: "open",
+        images: ["https://img/1.jpg", "https://img/2.jpg"],
+        imageEmbeddings: [existingEmb],
+      },
+    ]);
+
+    await enqueueFailedEmbeddings("item_multi", ["https://img/2.jpg"], {
+      JobModel,
+      scheduleTimer: false,
+    });
+
+    let matchTriggered = false;
+    const res = await processRetryJob(jobsList[0], {
+      ItemModel,
+      JobModel,
+      generateEmbeddingFn: async (url) => ({
+        imageUrl: url,
+        embedding: VEC_WALLET_A_ANGLE2,
+        modelName: "openai/clip-vit-base-patch32",
+        modelVersion: "v1",
+        createdAt: new Date(),
+      }),
+      computeMatchesFn: async () => {
+        matchTriggered = true;
+      },
+    });
+
+    const saved = itemsMap.get("item_multi");
+    assert(
+      res.status === "completed" &&
+        res.reason === "embedded" &&
+        jobsList[0].status === "completed" &&
+        saved.imageEmbeddings.length === 2 &&
+        saved.imageEmbeddings[0].imageUrl === "https://img/1.jpg" &&
+        saved.imageEmbeddings[1].imageUrl === "https://img/2.jpg" &&
+        matchTriggered,
+      "Retry success recovers missing embedding, preserves existing embedding, and triggers matching"
+    );
+  }
+
+  // 7c. Never regenerate valid existing embedding if already present
+  {
+    let embedCalls = 0;
+    const { jobsList, ItemModel, JobModel } = createMockStores(
+      [
+        {
+          _id: "item_existing",
+          status: "open",
+          images: ["https://img/1.jpg"],
+          imageEmbeddings: [{ imageUrl: "https://img/1.jpg", embedding: VEC_WALLET_A }],
+        },
+      ],
+      [
+        {
+          _id: "job_existing",
+          item: "item_existing",
+          imageUrl: "https://img/1.jpg",
+          status: "pending",
+          attempts: 0,
+          maxAttempts: 4,
+          nextRetryAt: new Date(0),
+        },
+      ]
+    );
+    const res = await processRetryJob(jobsList[0], {
+      ItemModel,
+      JobModel,
+      generateEmbeddingFn: async () => {
+        embedCalls++;
+        return null;
+      },
+    });
+    assert(
+      res.status === "completed" && res.reason === "already_embedded" && embedCalls === 0,
+      "Retry skips and completes without regenerating valid existing embeddings"
+    );
+  }
+
+  // 7d. Exhausted retries mark job failed after maxAttempts
+  {
+    const { jobsList, ItemModel, JobModel } = createMockStores([
+      {
+        _id: "item_fail",
+        status: "open",
+        images: ["https://img/fail.jpg"],
+        imageEmbeddings: [],
+      },
+    ]);
+    await enqueueFailedEmbeddings("item_fail", ["https://img/fail.jpg"], {
+      JobModel,
+      backoffSchedule: [100, 200],
+      scheduleTimer: false,
+    });
+
+    const r1 = await processRetryJob(jobsList[0], {
+      ItemModel,
+      JobModel,
+      generateEmbeddingFn: async () => null,
+      backoffSchedule: [100, 200],
+    });
+    const r2 = await processRetryJob(jobsList[0], {
+      ItemModel,
+      JobModel,
+      generateEmbeddingFn: async () => null,
+      backoffSchedule: [100, 200],
+    });
+    assert(
+      r1.status === "pending" &&
+        r1.attempts === 1 &&
+        r2.status === "failed" &&
+        r2.attempts === 2 &&
+        jobsList[0].status === "failed",
+      "Exhausted retries transition job from pending -> failed after maxAttempts"
+    );
+  }
+
+  // 7e. Backend restart recovery (resets interrupted 'processing' jobs and runs due jobs)
+  {
+    const nowMs = Date.now();
+    const { itemsMap, jobsList, ItemModel, JobModel } = createMockStores(
+      [
+        {
+          _id: "item_restart",
+          status: "open",
+          images: ["https://img/restart.jpg"],
+          imageEmbeddings: [],
+        },
+      ],
+      [
+        {
+          _id: "job_restart",
+          item: "item_restart",
+          imageUrl: "https://img/restart.jpg",
+          status: "processing", // interrupted mid-flight by Render restart
+          attempts: 1,
+          maxAttempts: 4,
+          nextRetryAt: new Date(nowMs - 5000),
+        },
+      ]
+    );
+
+    const rec = await recoverPendingEmbeddingJobs({
+      ItemModel,
+      JobModel,
+      generateEmbeddingFn: async (url) => ({
+        imageUrl: url,
+        embedding: VEC_WALLET_A,
+        modelName: "openai/clip-vit-base-patch32",
+        modelVersion: "v1",
+        createdAt: new Date(),
+      }),
+      computeMatchesFn: async () => {},
+      scheduleTimer: false,
+      nowFn: () => nowMs,
+    });
+
+    assert(
+      rec.processed === 1 &&
+        jobsList[0].status === "completed" &&
+        itemsMap.get("item_restart").imageEmbeddings.length === 1,
+      "Backend startup recovery resets interrupted processing jobs and recovers embeddings"
+    );
+  }
+
+  // 7f. Image replacement & deletion prevent stale retry jobs from updating the wrong image
+  {
+    const { itemsMap, jobsList, ItemModel, JobModel } = createMockStores(
+      [
+        {
+          _id: "item_replace",
+          status: "open",
+          images: ["https://img/new.jpg"], // old.jpg was replaced!
+          imageEmbeddings: [],
+        },
+      ],
+      [
+        {
+          _id: "job_stale",
+          item: "item_replace",
+          imageUrl: "https://img/old.jpg",
+          status: "pending",
+          attempts: 0,
+          maxAttempts: 4,
+          nextRetryAt: new Date(0),
+        },
+      ]
+    );
+
+    let embedCalls = 0;
+    const res = await processRetryJob(jobsList[0], {
+      ItemModel,
+      JobModel,
+      generateEmbeddingFn: async () => {
+        embedCalls++;
+        return { imageUrl: "https://img/old.jpg", embedding: VEC_WALLET_A };
+      },
+    });
+    assert(
+      res.status === "cancelled" &&
+        res.reason === "image_removed" &&
+        embedCalls === 0 &&
+        itemsMap.get("item_replace").imageEmbeddings.length === 0,
+      "Image replacement cancels stale retry job without updating item"
+    );
+
+    // Explicit cancel on image deletion
+    await enqueueFailedEmbeddings("item_replace", ["https://img/new.jpg"], {
+      JobModel,
+      scheduleTimer: false,
+    });
+    const cancelledCount = await cancelRetryJobsForItem("item_replace", ["https://img/new.jpg"], {
+      JobModel,
+    });
+    assert(
+      cancelledCount === 1 && jobsList.find((j) => j.imageUrl === "https://img/new.jpg").status === "cancelled",
+      "Image deletion cancels pending retry jobs for the deleted image"
+    );
+  }
 
   console.log(`\n=== Test Summary: ${passed} Passed, ${failed} Failed ===`);
   if (failed > 0) process.exit(1);

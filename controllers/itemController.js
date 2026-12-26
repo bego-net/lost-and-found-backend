@@ -2,7 +2,8 @@ import path from "path";
 import Item from "../models/Item.js";
 import Notification from "../models/Notification.js";
 import { findMatches } from "./aiController.js";
-import { processItemImages } from "../services/visionService.js";
+import { processItemImagesWithFailures } from "../services/visionService.js";
+import { enqueueFailedEmbeddings } from "../services/embeddingRetryService.js";
 import { sanitizeItemForResponse } from "../services/hybridMatcher.js";
 import { resolveNormalizedCategory } from "../utils/categoryCompatibility.js";
 
@@ -109,13 +110,17 @@ export const createItem = async (req, res) => {
         // Step A: Generate CLIP embeddings for uploaded images
         if (imageUrls.length > 0) {
           console.log(`[ItemController] Generating embeddings for ${imageUrls.length} images...`);
-          const imageEmbeddings = await processItemImages(imageUrls);
+          const { embeddings: imageEmbeddings, failedUrls } = await processItemImagesWithFailures(imageUrls);
           if (imageEmbeddings.length > 0) {
             newItem.imageEmbeddings = imageEmbeddings;
             await newItem.save();
             console.log(`[ItemController] Stored ${imageEmbeddings.length} embeddings for item ${newItem._id}`);
-          } else {
-            console.warn(`[ItemController] No embeddings generated for item ${newItem._id} — vision service may be offline`);
+          }
+          if (failedUrls.length > 0) {
+            console.warn(
+              `[ItemController] ${failedUrls.length}/${imageUrls.length} image(s) failed embedding for item ${newItem._id}; queuing persistent retries`
+            );
+            await enqueueFailedEmbeddings(newItem._id, failedUrls);
           }
         }
 

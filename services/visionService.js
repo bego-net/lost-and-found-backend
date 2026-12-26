@@ -2,11 +2,20 @@ import fs from "fs";
 import path from "path";
 import fetch from "node-fetch";
 
-const VISION_SERVICE_URL = process.env.VISION_SERVICE_URL || "http://localhost:8000";
-const VISION_SERVICE_TIMEOUT = parseInt(process.env.VISION_SERVICE_TIMEOUT || "10000", 10);
-const RANKING_TIMEOUT = parseInt(process.env.VISION_RANKING_TIMEOUT || "30000", 10);
-const DEFAULT_MODEL_NAME = process.env.CLIP_MODEL_NAME || "openai/clip-vit-base-patch32";
-const DEFAULT_MODEL_VERSION = process.env.CLIP_MODEL_VERSION || "v1";
+/**
+ * Read vision service configuration lazily from process.env so ESM import
+ * hoisting never freezes default values before dotenv loads.
+ */
+export function getVisionConfig(env = process.env) {
+  return {
+    url: env.VISION_SERVICE_URL || "http://localhost:8000",
+    timeout: parseInt(env.VISION_SERVICE_TIMEOUT || "25000", 10),
+    rankingTimeout: parseInt(env.VISION_RANKING_TIMEOUT || "30000", 10),
+    modelName: env.CLIP_MODEL_NAME || "openai/clip-vit-base-patch32",
+    modelVersion: env.CLIP_MODEL_VERSION || "v1",
+    apiSecret: (env.VISION_API_SECRET || "").trim(),
+  };
+}
 
 /**
  * Resolve image path or URL into a File/Buffer/Stream payload.
@@ -33,16 +42,17 @@ export async function generateEmbeddingForImage(imagePathOrUrl) {
     return null;
   }
 
+  const visionConfig = getVisionConfig();
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), VISION_SERVICE_TIMEOUT);
+  const timeoutId = setTimeout(() => controller.abort(), visionConfig.timeout);
 
   try {
     const formData = new FormData();
     const isRemote = /^https?:\/\//i.test(imagePathOrUrl);
 
     if (isRemote) {
-      // Remote image (e.g. Cloudinary)
-      const imageRes = await fetch(imagePathOrUrl);
+      // Remote image (e.g. Cloudinary) with shared AbortController timeout
+      const imageRes = await fetch(imagePathOrUrl, { signal: controller.signal });
       if (!imageRes.ok) {
         throw new Error(`Failed to download remote image from ${imagePathOrUrl}: HTTP ${imageRes.status}`);
       }
@@ -64,8 +74,13 @@ export async function generateEmbeddingForImage(imagePathOrUrl) {
       formData.append("file", blob, filename);
     }
 
-    const response = await fetch(`${VISION_SERVICE_URL}/embed`, {
+    const embedHeaders = visionConfig.apiSecret
+      ? { "X-Vision-Secret": visionConfig.apiSecret }
+      : {};
+
+    const response = await fetch(`${visionConfig.url}/embed`, {
       method: "POST",
+      headers: embedHeaders,
       body: formData,
       signal: controller.signal,
     });
@@ -86,14 +101,14 @@ export async function generateEmbeddingForImage(imagePathOrUrl) {
     return {
       imageUrl: imagePathOrUrl,
       embedding: data.embedding,
-      modelName: data.model_name || DEFAULT_MODEL_NAME,
-      modelVersion: data.model_version || DEFAULT_MODEL_VERSION,
+      modelName: data.model_name || visionConfig.modelName,
+      modelVersion: data.model_version || visionConfig.modelVersion,
       createdAt: data.created_at ? new Date(data.created_at) : new Date(),
     };
   } catch (error) {
     clearTimeout(timeoutId);
     if (error.name === "AbortError") {
-      console.warn(`[VisionService] Timeout (${VISION_SERVICE_TIMEOUT}ms) requesting embedding for image: ${imagePathOrUrl}`);
+      console.warn(`[VisionService] Timeout (${visionConfig.timeout}ms) requesting embedding for image: ${imagePathOrUrl}`);
     } else {
       console.warn(`[VisionService] Embedding generation skipped/failed for ${imagePathOrUrl}:`, error.message);
     }
@@ -120,6 +135,39 @@ export async function processItemImages(imageUrls = []) {
 }
 
 /**
+ * Batch process image URLs and return both succeeded embeddings and failed URLs
+ * so callers can persist retry jobs for only the images missing embeddings.
+ *
+ * @param {string[]} imageUrls
+ * @returns {Promise<{ embeddings: Array, failedUrls: string[] }>}
+ */
+export async function processItemImagesWithFailures(imageUrls = []) {
+  if (!Array.isArray(imageUrls) || imageUrls.length === 0) {
+    return { embeddings: [], failedUrls: [] };
+  }
+
+  const results = await Promise.all(
+    imageUrls.map(async (url) => ({
+      url,
+      embedding: await generateEmbeddingForImage(url),
+    }))
+  );
+
+  const embeddings = [];
+  const failedUrls = [];
+
+  for (const r of results) {
+    if (r.embedding) {
+      embeddings.push(r.embedding);
+    } else if (typeof r.url === "string" && r.url.trim().length > 0) {
+      failedUrls.push(r.url);
+    }
+  }
+
+  return { embeddings, failedUrls };
+}
+
+/**
  * @deprecated Option B uses Node.js cosine similarity inside hybridMatcher.js
  * using stored, normalized CLIP embeddings so candidate embeddings are never sent
  * to the Python vision service during normal searches. Kept only for legacy compatibility.
@@ -137,8 +185,9 @@ export async function rankImageCandidates(targetEmbeddings = [], candidates = []
     return new Map();
   }
 
+  const visionConfig = getVisionConfig();
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), RANKING_TIMEOUT);
+  const timeoutId = setTimeout(() => controller.abort(), visionConfig.rankingTimeout);
 
   try {
     console.log(`[VisionService] Ranking ${validCandidates.length} candidates (${candidates.length - validCandidates.length} skipped - no embeddings) against ${targetEmbeddings.length} target embeddings`);
@@ -151,9 +200,14 @@ export async function rankImageCandidates(targetEmbeddings = [], candidates = []
       })),
     };
 
-    const response = await fetch(`${VISION_SERVICE_URL}/rank-candidates`, {
+    const rankHeaders = {
+      "Content-Type": "application/json",
+      ...(visionConfig.apiSecret ? { "X-Vision-Secret": visionConfig.apiSecret } : {}),
+    };
+
+    const response = await fetch(`${visionConfig.url}/rank-candidates`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: rankHeaders,
       body: JSON.stringify(payload),
       signal: controller.signal,
     });
@@ -179,7 +233,7 @@ export async function rankImageCandidates(targetEmbeddings = [], candidates = []
   } catch (error) {
     clearTimeout(timeoutId);
     if (error.name === "AbortError") {
-      console.error(`[VisionService] Ranking TIMED OUT after ${RANKING_TIMEOUT}ms with ${validCandidates.length} candidates`);
+      console.error(`[VisionService] Ranking TIMED OUT after ${visionConfig.rankingTimeout}ms with ${validCandidates.length} candidates`);
     } else {
       console.error("[VisionService] Vector ranking FAILED:", error.message);
     }

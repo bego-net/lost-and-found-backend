@@ -5,7 +5,11 @@ import { protect } from "../middleware/authMiddleware.js";
 import upload from "../middleware/upload.js";
 import cloudUpload from "../middleware/cloudUpload.js";
 import { createItem, normalizeImagePath } from "../controllers/itemController.js";
-import { processItemImages } from "../services/visionService.js";
+import { processItemImagesWithFailures } from "../services/visionService.js";
+import {
+  enqueueFailedEmbeddings,
+  cancelRetryJobsForItem,
+} from "../services/embeddingRetryService.js";
 import { getItemMatches, refreshItemMatches } from "../controllers/aiController.js";
 import {
   computeAndStoreMatches,
@@ -16,12 +20,24 @@ import { resolveNormalizedCategory } from "../utils/categoryCompatibility.js";
 
 const router = express.Router();
 
-const hasCloudinaryConfig =
-  Boolean(process.env.CLOUDINARY_CLOUD_NAME) &&
-  Boolean(process.env.CLOUDINARY_API_KEY) &&
-  Boolean(process.env.CLOUDINARY_API_SECRET);
+/**
+ * Check Cloudinary env vars lazily so ESM import hoisting never freezes false
+ * before dotenv loads. Does not alter upload storage or behavior.
+ */
+export function isCloudinaryConfigured(env = process.env) {
+  return (
+    Boolean(env.CLOUDINARY_CLOUD_NAME) &&
+    Boolean(env.CLOUDINARY_API_KEY) &&
+    Boolean(env.CLOUDINARY_API_SECRET)
+  );
+}
 
-const itemUpload = hasCloudinaryConfig ? cloudUpload : upload;
+const itemUpload = {
+  array: (fieldName, maxCount) => (req, res, next) => {
+    const activeUpload = isCloudinaryConfigured() ? cloudUpload : upload;
+    return activeUpload.array(fieldName, maxCount)(req, res, next);
+  },
+};
 
 function toPublicImagePath(filePath) {
   if (!filePath) return null;
@@ -77,13 +93,13 @@ router.get("/search", async (req, res) => {
 ===================================================== */
 router.get("/", async (req, res) => {
   try {
-    const { search, type, category, status, page = 1, limit = 50 } = req.query;
+    const { search, type, category, location, status, page = 1, limit = 50 } = req.query;
 
     const queryObj = {};
     const andConditions = [];
 
-    if (search) {
-      const regex = new RegExp(search, "i");
+    if (search && search.trim() !== "") {
+      const regex = new RegExp(search.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
       andConditions.push({
         $or: [
           { title: regex },
@@ -93,6 +109,11 @@ router.get("/", async (req, res) => {
           { normalizedCategory: regex },
         ],
       });
+    }
+
+    if (location && location.trim() !== "") {
+      const locRegex = new RegExp(location.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+      andConditions.push({ location: locRegex });
     }
 
     if (type === "lost" || type === "found") {
@@ -281,17 +302,31 @@ router.put("/:id", protect, itemUpload.array("images", 5), async (req, res) => {
           emb.embedding.length > 0
       );
 
+      // Cancel any pending retry jobs for images that were removed or replaced
+      const removedImages = (item.images || []).filter((url) => !finalSet.has(url));
+      if (removedImages.length > 0) {
+        await cancelRetryJobsForItem(req.params.id, removedImages);
+      }
+
       // Generate embeddings ONLY for newly uploaded images
       let addedEmbeddings = [];
+      let failedNewUrls = [];
       if (newImages.length > 0) {
         try {
-          addedEmbeddings = await processItemImages(newImages);
+          const resVision = await processItemImagesWithFailures(newImages);
+          addedEmbeddings = resVision.embeddings;
+          failedNewUrls = resVision.failedUrls;
         } catch (visionErr) {
           console.error("Vision Service Error during item update:", visionErr);
+          failedNewUrls = [...newImages];
         }
       }
 
       updateData.imageEmbeddings = [...retainedEmbeddings, ...addedEmbeddings];
+
+      if (failedNewUrls.length > 0) {
+        await enqueueFailedEmbeddings(req.params.id, failedNewUrls);
+      }
     }
 
     const updatedItem = await Item.findByIdAndUpdate(req.params.id, updateData, {
@@ -361,6 +396,7 @@ router.delete("/:id/image", protect, async (req, res) => {
     );
 
     await item.save();
+    await cancelRetryJobsForItem(item._id, [image]);
 
     // Clear stale matches & cache, then recompute asynchronously
     await invalidateMatchesForItem(item._id);
@@ -410,6 +446,7 @@ router.delete("/:id", protect, async (req, res) => {
       })
     );
 
+    await cancelRetryJobsForItem(item._id, null);
     await invalidateMatchesForItem(item._id);
     await item.deleteOne();
 

@@ -1,8 +1,8 @@
-import dotenv from "dotenv";
-dotenv.config();
+import "dotenv/config";
 
 import express from "express";
 import mongoose from "mongoose";
+import { getMongoDbName, getMongoConnectOptions } from "./config/db.js";
 import cors from "cors";
 import helmet from "helmet";
 import rateLimit from "express-rate-limit";
@@ -14,6 +14,7 @@ import path from "path";
 import Notification from "./models/Notification.js";
 import Message from "./models/Message.js";
 import contactRoutes from "./routes/contactRoutes.js";
+import { startEmbeddingRetryRecovery } from "./services/embeddingRetryService.js";
 
 /* ===========================
    PASSPORT CONFIG
@@ -276,9 +277,21 @@ app.use((err, req, res, next) => {
    DATABASE CONNECTION
 =========================== */
 
+const mongoDbName = getMongoDbName();
+if (!process.env.MONGO_DB_NAME?.trim()) {
+  console.warn(
+    `[DB] MONGO_DB_NAME is not set; defaulting to "${mongoDbName}". Set MONGO_DB_NAME=${mongoDbName} in your environment.`
+  );
+}
+
 mongoose
-  .connect(process.env.MONGO_URI)
-  .then(() => console.log("MongoDB connected"))
+  .connect(process.env.MONGO_URI, getMongoConnectOptions())
+  .then(() => {
+    console.log(
+      `MongoDB connected (database: ${mongoose.connection.db?.databaseName || mongoDbName})`
+    );
+    startEmbeddingRetryRecovery();
+  })
   .catch((err) => console.error("DB connection error:", err));
 
 /* ===========================

@@ -9,12 +9,11 @@
  *   node scripts/backfillNormalizedCategories.js          # dry run
  *   node scripts/backfillNormalizedCategories.js --apply  # apply updates
  */
-import dotenv from "dotenv";
+import "dotenv/config";
 import mongoose from "mongoose";
 import Item from "../models/Item.js";
+import { getMongoDbName, getMongoConnectOptions } from "../config/db.js";
 import { resolveNormalizedCategory } from "../utils/categoryCompatibility.js";
-
-dotenv.config();
 
 const APPLY = process.argv.includes("--apply");
 
@@ -25,8 +24,10 @@ async function main() {
     process.exit(1);
   }
 
-  console.log(`Mode: ${APPLY ? "APPLY (writes normalizedCategory only)" : "DRY-RUN (read-only)"}`);
-  await mongoose.connect(uri, { serverSelectionTimeoutMS: 10000 });
+  const dbName = getMongoDbName();
+  console.log(`Mode: ${APPLY ? "APPLY (writes normalizedCategory only)" : "DRY-RUN (read-only)"} | dbName: ${dbName}`);
+  await mongoose.connect(uri, getMongoConnectOptions({ serverSelectionTimeoutMS: 10000 }));
+  console.log(`Connected database: ${mongoose.connection.db.databaseName}`);
 
   const items = await Item.find({})
     .select("_id title description category normalizedCategory")

@@ -9,12 +9,11 @@
  *   node scripts/backfillEmbeddings.js          # dry run
  *   node scripts/backfillEmbeddings.js --apply  # generate and store missing embeddings
  */
-import dotenv from "dotenv";
+import "dotenv/config";
 import mongoose from "mongoose";
 import Item from "../models/Item.js";
-import { generateEmbeddingForImage } from "../services/visionService.js";
-
-dotenv.config();
+import { getMongoDbName, getMongoConnectOptions } from "../config/db.js";
+import { generateEmbeddingForImage, getVisionConfig } from "../services/visionService.js";
 
 const APPLY = process.argv.includes("--apply");
 
@@ -25,8 +24,13 @@ async function main() {
     process.exit(1);
   }
 
-  console.log(`Mode: ${APPLY ? "APPLY (generates missing embeddings only)" : "DRY-RUN (read-only)"}`);
-  await mongoose.connect(uri, { serverSelectionTimeoutMS: 10000 });
+  const dbName = getMongoDbName();
+  const visionConfig = getVisionConfig();
+  console.log(
+    `Mode: ${APPLY ? "APPLY (generates missing embeddings only)" : "DRY-RUN (read-only)"} | dbName: ${dbName} | visionUrl: ${visionConfig.url}`
+  );
+  await mongoose.connect(uri, getMongoConnectOptions({ serverSelectionTimeoutMS: 10000 }));
+  console.log(`Connected database: ${mongoose.connection.db.databaseName}`);
 
   const items = await Item.find({ "images.0": { $exists: true } })
     .select("_id title images +imageEmbeddings")

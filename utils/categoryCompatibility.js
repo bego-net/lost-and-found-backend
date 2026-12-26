@@ -124,10 +124,18 @@ export const CATEGORY_ALIASES = Object.freeze({
   earphones: "headset",
   airpod: "headset",
   airpods: "headset",
+  earpod: "headset",
+  earpods: "headset",
+  earpad: "headset",
+  earpads: "headset",
+  earpode: "headset",
+  earpodes: "headset",
   earpiece: "headset",
 
   // Glasses
   glasses: "glasses",
+  "eye glass": "glasses",
+  "eye glasses": "glasses",
   eyeglass: "glasses",
   eyeglasses: "glasses",
   sunglass: "glasses",
@@ -269,12 +277,12 @@ const KEYWORD_RULES = [
   {
     category: "headset",
     pattern:
-      /\b(headset|headsets|headphone|headphones|earbud|earbuds|earphone|earphones|airpods?|earpiece|galaxy buds|beats solo|beats studio)\b/i,
+      /\b(headsets?|headphones?|earbuds?|earphones?|airpods?|earpods?|earpads?|earpodes?|earpiece|galaxy buds|beats solo|beats studio)\b/i,
   },
   {
     category: "glasses",
     pattern:
-      /\b(eyeglasses?|sunglasses?|spectacles|eyewear|reading glasses|prescription glasses|ray[- ]?bans?|glasses|shades)\b/i,
+      /(?:\b(eye ?glass(?:es)?|eyeglasses?|sunglasses?|spectacles|eyewear|reading glasses|prescription glasses|ray[- ]?bans?|glasses|shades)\b|^\s*glass\s*$)/i,
   },
   {
     category: "wallet",
@@ -307,7 +315,7 @@ const KEYWORD_RULES = [
   {
     category: "jewelry",
     pattern:
-      /\b(wedding ring|engagement ring|necklace|bracelet|earrings?|wristwatch|smartwatch|watch|pendant|anklet|brooch|jewel(?:ry|lery)|gold chain|silver chain|ring)\b/i,
+      /\b(wedding rings?|engagement rings?|necklaces?|bracelets?|earrings?|wristwatches?|smartwatches?|watches?|pendants?|anklets?|brooch(?:es)?|jewel(?:ry|lery)|gold chains?|silver chains?|rings?)\b/i,
   },
   {
     category: "clothing",
@@ -327,7 +335,7 @@ const KEYWORD_RULES = [
   {
     // Generic charging terms fallback
     category: "charger",
-    pattern: /\b(adapter|charging|usb[- ]?c|cable)\b/i,
+    pattern: /\b(adapter|charging|usb[- ]?c|cable|wires?)\b/i,
   },
 ];
 
@@ -342,6 +350,25 @@ export function normalizeRawCategory(rawCategory = "") {
 }
 
 /**
+ * Deterministically classify an item category from its title only.
+ * Used to override misfiled categories using strong, unambiguous title keywords
+ * without letting weak description keywords override a reliable category.
+ *
+ * @param {string} title
+ * @returns {string|null} Canonical category or null if no title keyword matched
+ */
+export function classifyCategoryFromTitle(title = "") {
+  const safeTitle = typeof title === "string" ? title : "";
+  if (!safeTitle) return null;
+  for (const rule of KEYWORD_RULES) {
+    if (rule.pattern.test(safeTitle)) {
+      return rule.category;
+    }
+  }
+  return null;
+}
+
+/**
  * Deterministically classify an item category from its title and description.
  * Checks title first for higher precision, then combined title + description.
  *
@@ -353,12 +380,9 @@ export function classifyCategoryFromText(title = "", description = "") {
   const safeTitle = typeof title === "string" ? title : "";
   const safeDesc = typeof description === "string" ? description : "";
 
-  if (safeTitle) {
-    for (const rule of KEYWORD_RULES) {
-      if (rule.pattern.test(safeTitle)) {
-        return rule.category;
-      }
-    }
+  const fromTitle = classifyCategoryFromTitle(safeTitle);
+  if (fromTitle) {
+    return fromTitle;
   }
 
   const combined = `${safeTitle} ${safeDesc}`.trim();
@@ -377,7 +401,8 @@ export function classifyCategoryFromText(title = "", description = "") {
  * Resolve the normalized category for an item without mutating `item.category`.
  *
  * Resolution order:
- * 1. If raw `category` is already a granular canonical category or alias -> return it.
+ * 1. If raw `category` is an explicit granular canonical category or alias -> return it
+ *    authoritatively without overriding it using title keywords.
  * 2. If raw `category` is a broad legacy bucket (`electronics`, `accessories`, `other`, etc.)
  *    or unknown/missing -> run deterministic keyword classification on title + description.
  * 3. If keyword classification finds nothing -> keep safe fallback bucket (`electronics`,
@@ -389,7 +414,7 @@ export function classifyCategoryFromText(title = "", description = "") {
 export function resolveNormalizedCategory(item = {}) {
   const rawNormalized = normalizeRawCategory(item.category);
 
-  // Explicit granular category (including aliases like "bag" -> "bags", "id" -> "documents")
+  // Explicit canonical category is authoritative and never overridden by title keywords
   if (CANONICAL_CATEGORIES.includes(rawNormalized)) {
     return rawNormalized;
   }
