@@ -31,6 +31,7 @@ import itemRoutes from "./routes/itemRoutes.js";
 import messageRoutes from "./routes/messageRoutes.js";
 import notificationRoutes from "./routes/notificationRoutes.js";
 import adminRoutes from "./routes/adminRoutes.js";
+import chatbotRoutes from "./routes/chatbotRoutes.js";
 
 const app = express();
 const server = http.createServer(app);
@@ -110,6 +111,7 @@ app.use("/api/items", itemRoutes);
 app.use("/api/messages", messageRoutes);
 app.use("/api/notifications", notificationRoutes);
 app.use("/api/contact", contactRoutes);
+app.use("/api/chatbot", chatbotRoutes);
 /* ===========================
    TEST ENDPOINT
 =========================== */
